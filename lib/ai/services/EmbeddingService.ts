@@ -1,4 +1,5 @@
-import { EmbeddingError } from "../errors"
+import { Configuration, OpenAIApi } from "openai-edge"
+import { EmbeddingError, NetworkError, RateLimitError } from "../errors"
 import { Embedding, AIConfig } from "@/lib/types"
 
 export interface EmbeddingService {
@@ -6,22 +7,20 @@ export interface EmbeddingService {
   embedBatch(texts: string[]): Promise<Embedding[]>
 }
 
-const DEFAULT_DIMENSIONS = 64
-
-const buildVectorFromText = (text: string, dimensions = DEFAULT_DIMENSIONS): number[] => {
-  const vector = new Array(dimensions).fill(0)
-
-  for (let i = 0; i < text.length; i++) {
-    const charCode = text.charCodeAt(i)
-    const index = i % dimensions
-    vector[index] += charCode / 255
-  }
-
-  const magnitude = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0)) || 1
-  return vector.map((value) => value / magnitude)
+const parseRetryAfter = (headers: Headers) => {
+  const retry = headers.get("retry-after")
+  if (!retry) return 60000
+  const parsed = Number(retry)
+  return Number.isFinite(parsed) ? parsed * 1000 : 60000
 }
 
-export const createEmbeddingService = (config: AIConfig = new AIConfig()): EmbeddingService => {
+export const createEmbeddingService = (config: AIConfig): EmbeddingService => {
+  if (!config.openAiApiKey) {
+    throw new Error("OPENAI_API_KEY is required to create the embedding service.")
+  }
+
+  const client = new OpenAIApi(new Configuration({ apiKey: config.openAiApiKey }))
+
   const embed = async (text: string): Promise<Embedding> => {
     if (!text.trim()) {
       throw new EmbeddingError("Cannot embed empty text", {
@@ -30,15 +29,61 @@ export const createEmbeddingService = (config: AIConfig = new AIConfig()): Embed
       })
     }
 
-    const vector = buildVectorFromText(text)
+    try {
+      const response = await client.createEmbedding({
+        model: config.embeddingModel,
+        input: text,
+      })
 
-    return new Embedding({
-      vector,
-      text,
-      model: config.embeddingModel,
-      dimensions: vector.length,
-      timestamp: new Date(),
-    })
+      if (!response.ok) {
+        if (response.status === 429) {
+          throw new RateLimitError("Embedding request rate limited", {
+            retryAfter: parseRetryAfter(response.headers),
+            provider: "openai",
+          })
+        }
+
+        const details = await response.json().catch(() => ({}))
+        throw new EmbeddingError("Failed to generate embedding", {
+          input: text,
+          model: config.embeddingModel,
+          cause: details,
+        })
+      }
+
+      const data = await response.json()
+
+      const embeddingVector: number[] | undefined = data?.data?.[0]?.embedding
+      if (!embeddingVector) {
+        throw new EmbeddingError("OpenAI response did not include embedding data", {
+          input: text,
+          model: config.embeddingModel,
+          cause: data,
+        })
+      }
+
+      return new Embedding({
+        vector: embeddingVector,
+        text,
+        model: config.embeddingModel,
+        dimensions: embeddingVector.length,
+        timestamp: new Date(),
+      })
+    } catch (error) {
+      if (error instanceof RateLimitError || error instanceof EmbeddingError) {
+        throw error
+      }
+
+      if (error instanceof Error && error.name === "TypeError") {
+        throw new NetworkError("Network error while requesting embeddings", { cause: error })
+      }
+
+      throw new EmbeddingError("Unexpected error generating embedding", {
+        input: text,
+        model: config.embeddingModel,
+        cause: error,
+      })
+    }
   }
 
   const embedBatch = async (texts: string[]): Promise<Embedding[]> => {

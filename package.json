@@ -9,13 +9,6 @@
     "lint": "eslint"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "^2.0.22",
-    "@ai-sdk/openai": "^2.0.42",
-    "@effect/platform": "^0.92.1",
-    "@effect/schema": "^0.75.5",
-    "@radix-ui/react-slot": "^1.2.3",
-    "@upstash/vector": "^1.2.2",
-    "ai": "^5.0.59",
     "autoprefixer": "^10.4.21",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -26,9 +19,7 @@
     "react": "19.1.0",
     "react-dom": "19.1.0",
     "tailwind-merge": "^3.3.1",
-    "tailwindcss-animate": "^1.0.7",
-    "vectra": "^0.11.1",
-    "zod": "^4.1.11"
+    "tailwindcss-animate": "^1.0.7"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3",

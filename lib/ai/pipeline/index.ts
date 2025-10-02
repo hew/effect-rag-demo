@@ -8,28 +8,32 @@ import {
   ConfidenceMetrics,
   Document,
   AIConfig,
+  PipelineTrace,
+  PipelineStepTrace,
 } from "@/lib/types"
 import {
   RateLimitError,
-  NetworkError,
   VectorSearchError,
   HallucinationDetectedError,
 } from "../errors"
 
-export type SimulatedError = "none" | "hallucination" | "rateLimit" | "network"
+type AnswerInit = ConstructorParameters<typeof Answer>[0]
+type DocumentInit = ConstructorParameters<typeof Document>[0]
+
+export interface AnswerResult {
+  answer: Answer
+  metrics: ConfidenceMetrics
+  trace: PipelineTrace
+}
 
 const baseConfig = new AIConfig({
   openAiApiKey: process.env.OPENAI_API_KEY,
-  anthropicApiKey: process.env.ANTHROPIC_API_KEY,
-  completionModel: process.env.LLM_MODEL || "gpt-4-turbo-preview",
+  completionModel: process.env.LLM_MODEL || "gpt-4o-mini",
 })
 
 const embeddingService = createEmbeddingService(baseConfig)
 const vectorStoreService = createVectorStoreService()
 const llmService = createLLMService(baseConfig)
-
-type AnswerInit = ConstructorParameters<typeof Answer>[0]
-type DocumentInit = ConstructorParameters<typeof Document>[0]
 
 const buildContextFromDocuments = (documents: Document[], relevance: number): RAGContext => {
   const limitedDocs = documents.slice(0, 5)
@@ -44,100 +48,134 @@ const buildContextFromDocuments = (documents: Document[], relevance: number): RA
   })
 }
 
-const buildMetrics = (embeddingConfidence: number, searchConfidence: number, context: RAGContext) => {
-  const overallConfidence = embeddingConfidence * 0.2 + searchConfidence * 0.3 + context.relevanceScore * 0.5
+const computeOverallConfidence = (embeddingConf: number, searchConf: number, contextConf: number, answerConf: number) => {
+  const weighted = embeddingConf * 0.2 + searchConf * 0.25 + contextConf * 0.25 + answerConf * 0.3
+  return Math.max(0, Math.min(1, weighted))
+}
 
+const finalizeMetrics = (metrics: ConfidenceMetrics, answerConfidence: number): ConfidenceMetrics => {
   return new ConfidenceMetrics({
-    embeddingConfidence,
-    searchConfidence,
-    contextRelevance: context.relevanceScore,
-    answerConfidence: 0,
-    overallConfidence,
+    embeddingConfidence: metrics.embeddingConfidence,
+    searchConfidence: metrics.searchConfidence,
+    contextRelevance: metrics.contextRelevance,
+    answerConfidence,
+    overallConfidence: computeOverallConfidence(
+      metrics.embeddingConfidence,
+      metrics.searchConfidence,
+      metrics.contextRelevance,
+      answerConfidence
+    ),
   })
 }
 
-const applyHallucinationSimulation = (answer: Answer): Answer => {
-  const warnings = [...(answer.warnings ?? []), "Low confidence - insufficient context"]
-
-  const answerInit: AnswerInit = {
-    text: answer.text,
-    confidence: Math.min(answer.confidence, 0.45),
-    context: answer.context,
-    model: answer.model,
-    processingTimeMs: answer.processingTimeMs,
-  }
-
-  answerInit.reasoning = answer.reasoning
-    ? `${answer.reasoning} | Hallucination simulation lowered the confidence score`
-    : "Hallucination simulation lowered the confidence score"
-
-  if (answer.citations && answer.citations.length) {
-    answerInit.citations = answer.citations
-  }
-
-  answerInit.warnings = warnings
-
-  return new Answer(answerInit)
-}
-
-export const answerQuestion = async (question: Question, options?: { simulateError?: SimulatedError }): Promise<Answer> => {
-  const embedding = await embeddingService.embed(question.text)
-  const embeddingConfidence = embedding.vector.length > 0 ? 0.95 : 0.6
-
-  let searchResult
+const runStep = async <T>(
+  name: string,
+  steps: PipelineStepTrace[],
+  fn: () => Promise<T>
+): Promise<T> => {
+  const startTime = new Date()
   try {
-    searchResult = await vectorStoreService.hybridSearch(embedding, question.text, 8)
+    const result = await fn()
+    steps.push({ name, startTime, endTime: new Date(), status: "success" })
+    return result
   } catch (error) {
-    if (error instanceof VectorSearchError) {
-      searchResult = await vectorStoreService.keywordSearch(question.text, 8)
-    } else {
-      throw error
-    }
-  }
-
-  const context = buildContextFromDocuments(searchResult.documents, searchResult.confidence)
-  const metrics = buildMetrics(embeddingConfidence, searchResult.confidence, context)
-
-  try {
-    const answer = await llmService.generateAnswer(question, context, metrics)
-    return options?.simulateError === "hallucination" ? applyHallucinationSimulation(answer) : answer
-  } catch (error) {
-    if (error instanceof HallucinationDetectedError) {
-      const answerInit: AnswerInit = {
-        text: "I don't have enough reliable information in my knowledge base to answer that question accurately.",
-        confidence: Math.max(0.2, error.confidenceScore - 0.1),
-        context,
-        model: baseConfig.completionModel,
-        processingTimeMs: 0,
-        reasoning: error.reason,
-        warnings: ["Hallucination detected in initial response", error.reason],
-      }
-
-      return new Answer(answerInit)
-    }
+    steps.push({
+      name,
+      startTime,
+      endTime: new Date(),
+      status: "failure",
+      error: error instanceof Error ? error.message : String(error),
+    })
     throw error
   }
 }
 
-export const answerQuestionWithCircuitBreaker = async (
-  question: Question,
-  simulateError: SimulatedError = "none"
-): Promise<Answer> => {
-  if (simulateError === "rateLimit") {
-    throw new RateLimitError("Simulated rate limit reached", { retryAfter: 1500, provider: "demo" })
-  }
-
-  if (simulateError === "network") {
-    throw new NetworkError("Simulated network interruption")
-  }
+export const answerQuestion = async (question: Question): Promise<AnswerResult> => {
+  const steps: PipelineStepTrace[] = []
+  const trace = new PipelineTrace({
+    traceId: crypto.randomUUID(),
+    startTime: new Date(),
+    steps,
+  })
 
   try {
-    return await answerQuestion(question, { simulateError })
-  } catch (error) {
-    if (error instanceof RateLimitError) {
-      await new Promise((resolve) => setTimeout(resolve, error.retryAfter))
-      return answerQuestion(question, { simulateError })
+    const embedding = await runStep("Generate embedding", steps, () => embeddingService.embed(question.text))
+    const embeddingConfidence = embedding.vector.length > 0 ? 0.95 : 0.6
+
+    const searchResult = await runStep("Search knowledge base", steps, async () => {
+      try {
+        return await vectorStoreService.hybridSearch(embedding, question.text, 8)
+      } catch (error) {
+        if (error instanceof VectorSearchError) {
+          return vectorStoreService.keywordSearch(question.text, 8)
+        }
+        throw error
+      }
+    })
+
+    const context = await runStep("Build context", steps, async () => buildContextFromDocuments(searchResult.documents, searchResult.confidence))
+
+    const baseMetrics = new ConfidenceMetrics({
+      embeddingConfidence,
+      searchConfidence: searchResult.confidence,
+      contextRelevance: context.relevanceScore,
+      answerConfidence: 0,
+      overallConfidence: computeOverallConfidence(embeddingConfidence, searchResult.confidence, context.relevanceScore, 0),
+    })
+
+    try {
+      const answer = await runStep("Generate answer", steps, () => llmService.generateAnswer(question, context, baseMetrics))
+      const metrics = finalizeMetrics(baseMetrics, answer.confidence)
+
+      trace.steps = steps
+      trace.endTime = new Date()
+
+      return { answer, metrics, trace }
+    } catch (error) {
+      if (error instanceof HallucinationDetectedError) {
+        const fallbackAnswerInit: AnswerInit = {
+          text: "I don't have enough reliable information in my knowledge base to answer that question accurately.",
+          confidence: Math.max(0.2, error.confidenceScore - 0.1),
+          context,
+          model: baseConfig.completionModel,
+          processingTimeMs: 0,
+          reasoning: error.reason,
+          warnings: ["Hallucination detected in initial response", error.reason],
+        }
+
+        steps.push({
+          name: "Safeguard fallback",
+          startTime: new Date(),
+          endTime: new Date(),
+          status: "success",
+        })
+
+        const fallbackAnswer = new Answer(fallbackAnswerInit)
+        const metrics = finalizeMetrics(baseMetrics, fallbackAnswer.confidence)
+
+        trace.steps = steps
+        trace.endTime = new Date()
+
+        return { answer: fallbackAnswer, metrics, trace }
+      }
+
+      throw error
     }
+  } finally {
+    trace.steps = steps
+    trace.endTime = new Date()
+  }
+}
+
+export const answerQuestionWithCircuitBreaker = async (question: Question, attempt = 0): Promise<AnswerResult> => {
+  try {
+    return await answerQuestion(question)
+  } catch (error) {
+    if (error instanceof RateLimitError && attempt < baseConfig.maxRetries) {
+      await new Promise((resolve) => setTimeout(resolve, error.retryAfter))
+      return answerQuestionWithCircuitBreaker(question, attempt + 1)
+    }
+
     throw error
   }
 }

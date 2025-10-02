@@ -205,10 +205,10 @@ export class AIConfig {
   constructor(init: Partial<AIConfig> = {}) {
     this.openAiApiKey = init.openAiApiKey
     this.anthropicApiKey = init.anthropicApiKey
-    this.embeddingModel = init.embeddingModel ?? "text-embedding-ada-002"
-    this.completionModel = init.completionModel ?? "gpt-4-turbo-preview"
-    this.maxRetries = init.maxRetries ?? 3
-    this.timeoutMs = init.timeoutMs ?? 30000
+    this.embeddingModel = init.embeddingModel ?? "text-embedding-3-small"
+    this.completionModel = init.completionModel ?? "gpt-4o-mini"
+    this.maxRetries = init.maxRetries ?? 2
+    this.timeoutMs = init.timeoutMs ?? 45000
     this.maxContextTokens = init.maxContextTokens ?? 4000
     this.temperature = init.temperature ?? 0.7
     this.confidenceThreshold = init.confidenceThreshold ?? 0.7

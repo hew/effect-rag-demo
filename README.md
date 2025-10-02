@@ -1,14 +1,11 @@
-# Effect RAG (Local Demo)
+# Effect RAG Demo 
 
-This repository contains a fully local Retrieval-Augmented Generation demo. All “ML” work happens on your machine: embeddings are deterministic vectors derived from text, search happens in an in-memory vector store, and the response generator produces summaries without calling any external LLM APIs. The goal is to show the shape of a RAG pipeline without requiring real credentials.
+Effect RAG is a fully wired Retrieval-Augmented Generation demo that uses OpenAI for both embeddings and responses. It showcases a resilient pipeline with confidence tracking, typed error handling, and a visual trace of each pipeline stage.
 
-## Features
+## Prerequisites
 
-- 🔄 In-memory retrieval pipeline with toy embeddings and keyword fallback
-- 📊 Confidence metrics, pipeline step tracing, and warning surfacing
-- 🚨 Error simulation toggles (hallucination, network, rate limit) to explore resilience patterns
-- 🧪 Pure TypeScript services you can swap for real providers when needed
-- 💻 Runs entirely offline—no API keys, no network calls
+- Node.js 18+
+- An OpenAI API key with access to the selected chat + embedding models
 
 ## Quick Start
 
@@ -16,10 +13,35 @@ This repository contains a fully local Retrieval-Augmented Generation demo. All 
 git clone https://github.com/hew/effect-rag
 cd effect-rag
 npm install
+
+# Configure your OpenAI credentials
+cp .env.example .env
+echo "OPENAI_API_KEY=sk-..." >> .env
+
 npm run dev
 # visit http://localhost:3000
 ```
 
+## How It Works
+
+1. **Embeddings** – `lib/ai/services/EmbeddingService.ts` calls OpenAI to embed user questions and source documents.
+2. **Vector Store** – `lib/ai/services/VectorStoreService.ts` indexes embeddings with Vectra and provides hybrid (vector + keyword) search.
+3. **LLM Response** – `lib/ai/services/LLMService.ts` sends the top documents to OpenAI, validates the answer, and flags low-confidence outputs.
+4. **Pipeline Orchestration** – `lib/ai/pipeline/index.ts` coordinates the steps, computes confidence metrics, and emits a detailed trace.
+5. **API Route** – `app/api/chat/route.ts` seeds example documents, invokes the pipeline, and returns the answer, metrics, and trace to the UI.
+6. **UI** – `components/EffectRAGChat.tsx` displays the conversation, warnings, confidence scores, and the recorded pipeline steps.
+
+## Configuration
+
+Environment variables (see `.env.example`):
+
+| Name            | Required | Description                                   |
+|-----------------|----------|-----------------------------------------------|
+| `OPENAI_API_KEY`| ✅       | Used for both embeddings and chat completions |
+| `LLM_MODEL`     | ❌       | Override the default `gpt-4o-mini` model     |
+
+Models can be swapped out easily in `lib/ai/services/LLMService.ts` and `lib/types/index.ts` (AIConfig defaults).
+
 ## Contributing & License
 
-Contributions are welcome—open an issue or PR with improvements. Licensed under the MIT License.
+Issues and pull requests are welcome! Licensed under the MIT License.

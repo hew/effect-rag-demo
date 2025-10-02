@@ -1,6 +1,10 @@
+import { Configuration, OpenAIApi } from "openai-edge"
 import {
   HallucinationDetectedError,
   ContextOverflowError,
+  InvalidResponseError,
+  NetworkError,
+  RateLimitError,
 } from "../errors"
 import { Answer, Context as RAGContext, Question, AIConfig, ConfidenceMetrics } from "@/lib/types"
 
@@ -52,6 +56,12 @@ const detectHallucination = (text: string, context: RAGContext): boolean => {
 }
 
 export const createLLMService = (config: AIConfig = new AIConfig()): LLMService => {
+  if (!config.openAiApiKey) {
+    throw new Error("OPENAI_API_KEY is required to create the LLM service.")
+  }
+
+  const client = new OpenAIApi(new Configuration({ apiKey: config.openAiApiKey }))
+
   const validateAnswer = (answer: string, context: RAGContext): number => {
     let score = 1
 
@@ -111,36 +121,96 @@ export const createLLMService = (config: AIConfig = new AIConfig()): LLMService 
       .map((doc, index) => `(${index + 1}) ${doc.content}`)
       .join("\n\n")
 
-    const answerText = `Based on the retrieved documents, here is what I found:\n\n${summary}\n\nIn summary: ${question.text}`
+    const prompt = [
+      {
+        role: "system" as const,
+        content: `You are a precise technical assistant. Answer questions using ONLY the provided context. If the context lacks sufficient information, say so explicitly.`,
+      },
+      {
+        role: "user" as const,
+        content: `Question: ${question.text}\n\nContext:\n${summary}\n\nInstructions:\n- Cite sources with [number] where possible.\n- Be concise and factual.\n- If unsure, say you are unsure.`,
+      },
+    ]
 
-    const answerConfidence = validateAnswer(answerText, context)
+    let completionText: string | undefined
+
+    try {
+      const response = await client.createChatCompletion({
+        model: config.completionModel,
+        temperature: config.temperature,
+        max_tokens: 700,
+        messages: prompt,
+      })
+
+      if (!response.ok) {
+        if (response.status === 429) {
+          throw new RateLimitError("Completion request rate limited", {
+            retryAfter: Number(response.headers.get("retry-after")) * 1000 || 60000,
+            provider: "openai",
+          })
+        }
+
+        const details = await response.json().catch(() => ({}))
+        throw new InvalidResponseError("Failed to generate completion", {
+          response: details,
+          expectedFormat: "OpenAI chat completion response",
+        })
+      }
+
+      const data = await response.json()
+      completionText = data?.choices?.[0]?.message?.content?.trim()
+
+      if (!completionText) {
+        throw new InvalidResponseError("OpenAI returned an empty completion", {
+          response: data,
+          expectedFormat: "Non-empty completion text",
+        })
+      }
+    } catch (error) {
+      if (error instanceof RateLimitError || error instanceof InvalidResponseError) {
+        throw error
+      }
+
+      if (error instanceof Error && error.name === "TypeError") {
+        throw new NetworkError("Network error during completion request", { cause: error })
+      }
+
+      throw new InvalidResponseError("Unexpected error generating completion", {
+        response: error,
+        expectedFormat: "OpenAI chat completion response",
+      })
+    }
+
+    const answerConfidence = validateAnswer(completionText, context)
     const overallConfidence = confidenceMetrics
       ? Math.max(0, Math.min(1, confidenceMetrics.overallConfidence * 0.6 + answerConfidence * 0.4))
       : answerConfidence
 
-    if (overallConfidence < config.confidenceThreshold && detectHallucination(answerText, context)) {
+    if (overallConfidence < config.confidenceThreshold && detectHallucination(completionText, context)) {
       throw new HallucinationDetectedError("Potential hallucination detected in response", {
-        response: answerText,
+        response: completionText,
         confidenceScore: overallConfidence,
         reason: "Generated answer fell below the configured confidence threshold",
       })
     }
 
-    const citations = context.documents.map((_, index) => `${index + 1}`)
+    const citationMatches = completionText.match(/\[(\d+)\]/g) ?? []
+    const citations = citationMatches.map((entry) => entry.replace(/[\[\]]/g, ""))
+
+    const answerInit: AnswerInit = {
+      text: completionText,
+      confidence: overallConfidence,
+      context,
+      model: config.completionModel,
+      processingTimeMs: Date.now() - start,
+    }
+
     const warnings: string[] = []
     if (context.truncated) {
       warnings.push("Context was truncated due to length limits")
     }
     if (overallConfidence < 0.6) {
       warnings.push("Confidence is below the recommended threshold")
-    }
-
-    const answerInit: AnswerInit = {
-      text: answerText,
-      confidence: overallConfidence,
-      context,
-      model: config.completionModel,
-      processingTimeMs: Date.now() - start,
     }
 
     if (overallConfidence < 0.8) {

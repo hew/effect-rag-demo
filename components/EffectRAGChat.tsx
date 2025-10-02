@@ -19,6 +19,44 @@ interface PipelineStep {
   error?: string
 }
 
+const isPipelineStatus = (value: unknown): PipelineStep["status"] | undefined => {
+  if (value === "pending" || value === "running" || value === "success" || value === "failure") {
+    return value
+  }
+  return undefined
+}
+
+const normalizeTraceSteps = (raw: unknown): PipelineStep[] => {
+  if (!Array.isArray(raw)) return []
+  const steps: PipelineStep[] = []
+
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue
+    const record = entry as Record<string, unknown>
+    const name = typeof record.name === "string" ? record.name : undefined
+    const status = isPipelineStatus(record.status)
+    if (!name || !status) continue
+
+    const step: PipelineStep = { name, status }
+
+    if (typeof record.startTime === "string" && typeof record.endTime === "string") {
+      const start = Date.parse(record.startTime)
+      const end = Date.parse(record.endTime)
+      if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+        step.duration = end - start
+      }
+    }
+
+    if (typeof record.error === "string" && record.error.length > 0) {
+      step.error = record.error
+    }
+
+    steps.push(step)
+  }
+
+  return steps
+}
+
 interface ChatMessage {
   role: "user" | "assistant" | "system"
   content: string
@@ -29,21 +67,17 @@ interface ChatMessage {
   steps?: PipelineStep[]
 }
 
-type SimulateError = "none" | "hallucination" | "rateLimit" | "network"
-
 interface ChatState {
   messages: ChatMessage[]
   input: string
   isLoading: boolean
   showMetrics: boolean
-  simulateError: SimulateError
 }
 
 type ChatAction =
   | { type: "setInput"; input: string }
   | { type: "setIsLoading"; isLoading: boolean }
   | { type: "setShowMetrics"; showMetrics: boolean }
-  | { type: "setSimulateError"; simulateError: SimulateError }
   | { type: "addMessage"; message: ChatMessage }
   | { type: "replaceLastMessage"; message: ChatMessage }
   | { type: "updateLastSystemSteps"; steps: PipelineStep[] }
@@ -53,7 +87,6 @@ const initialState: ChatState = {
   input: "",
   isLoading: false,
   showMetrics: false,
-  simulateError: "none",
 }
 
 function chatReducer(state: ChatState, action: ChatAction): ChatState {
@@ -64,8 +97,6 @@ function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return { ...state, isLoading: action.isLoading }
     case "setShowMetrics":
       return { ...state, showMetrics: action.showMetrics }
-    case "setSimulateError":
-      return { ...state, simulateError: action.simulateError }
     case "addMessage":
       return { ...state, messages: [...state.messages, action.message] }
     case "replaceLastMessage":
@@ -92,14 +123,7 @@ function chatReducer(state: ChatState, action: ChatAction): ChatState {
 
 export default function EffectRAGChat() {
   const [state, dispatch] = useReducer(chatReducer, initialState)
-  const { messages, input, isLoading, showMetrics, simulateError } = state
-
-  const simulateOptions: Array<{ value: SimulateError; label: string }> = [
-    { value: "none", label: "None" },
-    { value: "hallucination", label: "Low Confidence" },
-    { value: "rateLimit", label: "Rate Limit" },
-    { value: "network", label: "Network" }
-  ]
+  const { messages, input, isLoading, showMetrics } = state
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -114,97 +138,76 @@ export default function EffectRAGChat() {
     dispatch({ type: "setInput", input: "" })
     dispatch({ type: "setIsLoading", isLoading: true })
 
-    // Simulate pipeline steps
     const steps: PipelineStep[] = [
-      { name: "Generating embedding", status: "pending" },
-      { name: "Searching vector store", status: "pending" },
-      { name: "Building context", status: "pending" },
-      { name: "Generating answer", status: "pending" },
-      { name: "Validating response", status: "pending" },
+      { name: "Generate embedding", status: "running" },
+      { name: "Search knowledge base", status: "pending" },
+      { name: "Build context", status: "pending" },
+      { name: "Generate answer", status: "pending" },
+      { name: "Safeguard fallback", status: "pending" },
     ]
 
     const systemMessage: ChatMessage = {
       role: "system",
-      content: "Processing through Effect.js pipeline",
+      content: "Processing through the Effect RAG pipeline",
       steps,
     }
 
     dispatch({ type: "addMessage", message: systemMessage })
 
     try {
-      // Simulate step-by-step processing
-      for (let i = 0; i < steps.length; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 500))
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ message: input }),
+      })
 
-        steps[i].status = "running"
-        dispatch({ type: "updateLastSystemSteps", steps: [...steps] })
+      const payload = await response.json().catch(() => ({}))
 
-        await new Promise((resolve) => setTimeout(resolve, 800))
+      if (!response.ok) {
+        const traceSteps = normalizeTraceSteps(payload?.trace?.steps)
 
-        // Simulate errors based on selection
-        if (simulateError === "rateLimit" && i === 0) {
-          steps[i].status = "failure"
-          steps[i].error = "Rate limit exceeded - retrying"
-          await new Promise((resolve) => setTimeout(resolve, 1000))
-          steps[i].status = "success"
-          steps[i].duration = 1800
-        } else if (simulateError === "network" && i === 1) {
-          steps[i].status = "failure"
-          steps[i].error = "Vector search failed"
-
-          steps.splice(i + 1, 0, {
-            name: "Fallback: Keyword search",
-            status: "running",
-          })
-
-          dispatch({ type: "updateLastSystemSteps", steps: [...steps] })
-
-          await new Promise((resolve) => setTimeout(resolve, 500))
-          steps[i + 1].status = "success"
-          steps[i + 1].duration = 300
-        } else {
-          steps[i].status = "success"
-          steps[i].duration = Math.floor(Math.random() * 500) + 200
+        if (traceSteps.length > 0) {
+          dispatch({ type: "updateLastSystemSteps", steps: traceSteps })
         }
 
-        dispatch({ type: "updateLastSystemSteps", steps: [...steps] })
+        const errorMessage = typeof payload?.message === "string"
+          ? payload.message
+          : "The pipeline was unable to complete your request."
+
+        const errorChatMessage: ChatMessage = {
+          role: "assistant",
+          content: errorMessage,
+          error: payload?.error,
+        }
+
+        dispatch({ type: "addMessage", message: errorChatMessage })
+        return
       }
 
-      // Generate response
-      const mockMetrics: ConfidenceMetrics = {
-        embeddingConfidence: simulateError === "hallucination" ? 0.95 : 0.98,
-        searchConfidence: simulateError === "network" ? 0.45 : 0.82,
-        contextRelevance: simulateError === "hallucination" ? 0.55 : 0.75,
-        answerConfidence: simulateError === "hallucination" ? 0.35 : 0.88,
-        overallConfidence: simulateError === "hallucination" ? 0.42 : 0.81,
-      }
+      const traceSteps = normalizeTraceSteps(payload?.trace?.steps)
 
-      const warnings: string[] = []
-      if (simulateError === "hallucination") {
-        warnings.push("Low confidence - insufficient context")
-      }
-      if (simulateError === "network") {
-        warnings.push("Using fallback search strategy")
+      if (traceSteps.length > 0) {
+        dispatch({ type: "updateLastSystemSteps", steps: traceSteps })
       }
 
       const assistantMessage: ChatMessage = {
         role: "assistant",
-        content: simulateError === "hallucination"
-          ? "I don't have sufficient reliable information to answer this question accurately."
-          : "Based on the context in my knowledge base: Effect.js provides powerful functional programming primitives for TypeScript, including railway-oriented programming patterns that make error handling explicit and composable. This enables building resilient AI applications with predictable failure modes.",
-        confidence: mockMetrics.overallConfidence,
-        metrics: mockMetrics,
-        ...(warnings.length > 0 ? { warnings } : {}),
+        content: payload.answer,
+        confidence: payload.confidence,
+        metrics: payload.metrics,
+        warnings: payload.warnings ?? undefined,
       }
 
-      dispatch({ type: "replaceLastMessage", message: assistantMessage })
+      dispatch({ type: "addMessage", message: assistantMessage })
     } catch (error) {
       const errorMessage: ChatMessage = {
         role: "assistant",
-        content: "An unexpected error occurred.",
+        content: "An unexpected error occurred while running the pipeline.",
         error: error instanceof Error ? error.message : "Unknown error",
       }
-      dispatch({ type: "replaceLastMessage", message: errorMessage })
+      dispatch({ type: "addMessage", message: errorMessage })
     } finally {
       dispatch({ type: "setIsLoading", isLoading: false })
     }
@@ -218,29 +221,6 @@ export default function EffectRAGChat() {
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">
-      {/* Error Simulation Controls - Clean, functional design */}
-      <div className="border border-gray-200 dark:border-gray-800 rounded-lg p-4">
-        <div className="flex items-center gap-4">
-          <span className="text-sm font-medium">Simulate error:</span>
-          <div className="flex gap-2">
-            {simulateOptions.map((option) => (
-              <button
-                key={option.value}
-                onClick={() => dispatch({ type: "setSimulateError", simulateError: option.value })}
-                className={cn(
-                  "px-3 py-1 text-sm rounded-md transition-colors",
-                  simulateError === option.value
-                    ? "bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900"
-                    : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
-                )}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
       {/* Chat Interface - Minimal, clear hierarchy */}
       <div className="border border-gray-200 dark:border-gray-800 rounded-lg">
         {/* Messages */}
@@ -312,7 +292,7 @@ export default function EffectRAGChat() {
               {message.role === "assistant" && (
                 <div className="space-y-2">
                   <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-lg p-4">
-                    <p className="text-sm leading-relaxed">{message.content}</p>
+                    <p className="text-sm leading-relaxed text-gray-900 dark:text-gray-100">{message.content}</p>
 
                     {message.warnings && (
                       <div className="mt-3 pt-3 border-t border-gray-100 dark:border-gray-800">
@@ -372,7 +352,7 @@ export default function EffectRAGChat() {
               value={input}
               onChange={(e) => dispatch({ type: "setInput", input: e.target.value })}
               placeholder="Ask about Effect.js..."
-              className="flex-1 px-3 py-2 text-sm bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+              className="flex-1 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 placeholder-gray-500 dark:placeholder-gray-400 bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               disabled={isLoading}
             />
             <button

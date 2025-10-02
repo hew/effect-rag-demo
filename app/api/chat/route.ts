@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server"
-import { answerQuestionWithCircuitBreaker, seedVectorStore, type SimulatedError } from "@/lib/ai/pipeline"
+import { answerQuestionWithCircuitBreaker, seedVectorStore } from "@/lib/ai/pipeline"
 import { Question, Document } from "@/lib/types"
 import {
   AIError,
@@ -47,7 +47,7 @@ let isInitialized = false
 
 export async function POST(req: NextRequest) {
   try {
-    const { message, simulateError } = await req.json()
+    const { message } = await req.json()
 
     if (!message) {
       return NextResponse.json({ error: "Message is required" }, { status: 400 })
@@ -63,28 +63,24 @@ export async function POST(req: NextRequest) {
       timestamp: new Date(),
     })
 
-    const allowedModes: SimulatedError[] = ["none", "hallucination", "rateLimit", "network"]
-    const requestedMode = typeof simulateError === "string" ? simulateError : "none"
-    const mode = (allowedModes.includes(requestedMode as SimulatedError)
-      ? requestedMode
-      : "none") as SimulatedError
-
-    const answer = await answerQuestionWithCircuitBreaker(question, mode)
+    const result = await answerQuestionWithCircuitBreaker(question)
+    const { answer, metrics, trace } = result
 
     return NextResponse.json({
       answer: answer.text,
       confidence: answer.confidence,
       metrics: {
-        embeddingConfidence: 0.98,
-        searchConfidence: answer.context.relevanceScore,
-        contextRelevance: answer.context.relevanceScore,
-        answerConfidence: answer.confidence,
-        overallConfidence: answer.confidence,
+        embeddingConfidence: metrics.embeddingConfidence,
+        searchConfidence: metrics.searchConfidence,
+        contextRelevance: metrics.contextRelevance,
+        answerConfidence: metrics.answerConfidence,
+        overallConfidence: metrics.overallConfidence,
       },
       warnings: answer.warnings,
       processingTime: answer.processingTimeMs,
       model: answer.model,
       citations: answer.citations,
+      trace,
     })
   } catch (error) {
     console.error("Pipeline error:", error)
